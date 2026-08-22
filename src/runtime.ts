@@ -256,31 +256,43 @@ export class ConversationRuntime {
 		return lines.join("\n").trim();
 	}
 
-	async completeActiveJob(text: string, remoteMessageId?: string, attachmentPaths?: string[]): Promise<void> {
+	async recordActiveJobOutbound(text: string, remoteMessageId?: string, attachmentPaths?: string[]): Promise<number> {
+		const job = this.activeJob;
+		if (!job) throw new Error("No active chat job");
+		const trimmed = text.trim();
+		if (trimmed.length === 0 && (attachmentPaths?.length ?? 0) === 0)
+			throw new Error("Outbound chat message must contain text or an attachment");
+		const triggerRecord = getLatestTriggerRecord(this.records, job);
+		const outbound = {
+			type: "outbound",
+			...buildBaseRecordFields(this.conversation, this.nextRecordId),
+			messageId: remoteMessageId || nextMessageId(this.conversation.service),
+			text: trimmed,
+			replyToMessageId: triggerRecord?.messageId,
+			jobId: job.jobId,
+			attachments: attachmentPaths?.length ? [...attachmentPaths] : undefined,
+		} as const;
+		await this.appendRecord(outbound);
+		return outbound.recordId;
+	}
+
+	async completeActiveJob(options?: {
+		disposition?: "sent" | "skipped";
+		outboundRecordIds?: number[];
+		skipReason?: string;
+	}): Promise<void> {
 		const job = this.activeJob;
 		if (!job) return;
-		let outboundRecordId: number | undefined;
-		const trimmed = text.trim();
-		if (trimmed.length > 0 || (attachmentPaths?.length ?? 0) > 0) {
-			const triggerRecord = getLatestTriggerRecord(this.records, job);
-			const outbound = {
-				type: "outbound",
-				...buildBaseRecordFields(this.conversation, this.nextRecordId),
-				messageId: remoteMessageId || nextMessageId(this.conversation.service),
-				text: trimmed,
-				replyToMessageId: triggerRecord?.messageId,
-				jobId: job.jobId,
-				attachments: attachmentPaths?.length ? [...attachmentPaths] : undefined,
-			} as const;
-			outboundRecordId = outbound.recordId;
-			await this.appendRecord(outbound);
-		}
+		const outboundRecordIds = options?.outboundRecordIds?.length ? [...options.outboundRecordIds] : undefined;
 		await this.appendRecord({
 			type: "job_completed",
 			...buildBaseRecordFields(this.conversation, this.nextRecordId),
 			jobId: job.jobId,
 			triggerRecordId: job.triggerRecordId,
-			outboundRecordId,
+			outboundRecordId: outboundRecordIds?.at(-1),
+			outboundRecordIds,
+			disposition: options?.disposition,
+			skipReason: options?.skipReason,
 		});
 		this.activeJob = undefined;
 	}

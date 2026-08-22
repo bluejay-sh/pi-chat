@@ -207,8 +207,13 @@ The encrypted blob is useless without the ephemeral private key held in pi-chat'
 | `edit` | Precise in-place edits |
 | `bash` | Execute commands (runs `/bin/bash` in the VM) |
 | `chat_history` | Search older messages from the chat log |
-| `chat_attach` | Queue files to send with the next reply |
+| `send_message` | Send visible text and/or attachments to the remote chat |
+| `skip_turn` | Explicitly finish a trigger without sending a response |
 | `chat_request_secret` | Request a secret from the user via encrypted exchange |
+
+For remote turns, ordinary assistant text stays inside the pi session. The model must explicitly choose `send_message`
+or `skip_turn`; only `send_message` produces the normal visible chat response. The remote typing indicator is driven by
+the streamed `send_message` tool call rather than the full agent turn.
 
 ---
 

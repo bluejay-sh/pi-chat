@@ -76,6 +76,9 @@ export interface JobCompletedRecord extends ChatRecordBase {
 	jobId: string;
 	triggerRecordId: number;
 	outboundRecordId?: number;
+	outboundRecordIds?: number[];
+	disposition?: "sent" | "skipped";
+	skipReason?: string;
 }
 export interface JobFailedRecord extends ChatRecordBase {
 	type: "job_failed";

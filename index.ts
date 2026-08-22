@@ -75,17 +75,26 @@ Skills:
 - Available skills are listed in your prompt. To use a skill, read its full .md file first, then follow its instructions.
 
 Attachments in the transcript are local file paths. Read them as needed.
-To send files back, write them under /workspace and use chat_attach.
+To send files back, write them under /workspace or /shared and pass those paths to send_message.
 Use chat_history to look up older messages when needed.
 
-Your response is sent as the bot's reply to the remote chat.`;
+Normal assistant text is private session output and is NOT sent to the remote chat.
+To send a visible response, you MUST use send_message.
+If the trigger does not warrant a response, you MUST use skip_turn.
+Do not end a remote chat turn without calling send_message or skip_turn.
+You may call send_message more than once when multiple visible messages are genuinely useful.
+After calling skip_turn, do not call any other tools for that turn.`;
 }
 
 type AssistantSummary = {
-	text?: string;
 	stopReason?: string;
 	errorMessage?: string;
 };
+
+type ChatTurnDisposition =
+	| { type: "pending" }
+	| { type: "sent"; outboundRecordIds: number[] }
+	| { type: "skipped"; reason?: string };
 
 type PersistedChatState = {
 	conversationId?: string;
@@ -413,17 +422,7 @@ function extractAssistantSummary(messages: unknown[]): AssistantSummary {
 		if (value.role !== "assistant") continue;
 		const stopReason = typeof value.stopReason === "string" ? value.stopReason : undefined;
 		const errorMessage = typeof value.errorMessage === "string" ? value.errorMessage : undefined;
-		const content = Array.isArray(value.content) ? value.content : [];
-		const text = content
-			.filter(
-				(block): block is { type: string; text?: string } =>
-					typeof block === "object" && block !== null && "type" in block,
-			)
-			.filter((block) => block.type === "text" && typeof block.text === "string")
-			.map((block) => block.text as string)
-			.join("")
-			.trim();
-		return { text: text || undefined, stopReason, errorMessage };
+		return { stopReason, errorMessage };
 	}
 	return {};
 }
@@ -442,13 +441,28 @@ export default function (pi: ExtensionAPI) {
 	let configLoadedAtLeastOnce = false;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
 	let workerStatusInterval: ReturnType<typeof setInterval> | undefined;
-	let queuedOutboundAttachments: string[] = [];
+	let chatTurnDisposition: ChatTurnDisposition = { type: "pending" };
+	let chatInteractionLock = Promise.resolve();
 	let pendingChatDispatch = false;
 	let pendingControlAction: (() => Promise<void>) | undefined;
 	let activeTriggerMessageId: string | undefined;
 
 	function persistChatState(conversationId?: string): void {
 		pi.appendEntry<PersistedChatState>(SESSION_STATE_CUSTOM_TYPE, { conversationId });
+	}
+
+	async function withChatInteractionLock<T>(action: () => Promise<T>): Promise<T> {
+		const previous = chatInteractionLock;
+		let release: () => void = () => undefined;
+		chatInteractionLock = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await previous;
+		try {
+			return await action();
+		} finally {
+			release();
+		}
 	}
 
 	function getPersistedConversationId(ctx: ExtensionContext): string | undefined {
@@ -989,47 +1003,118 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "chat_attach",
-		label: "Chat Attach",
-		description: "Queue one or more local files to be sent with the next pi-chat reply.",
-		promptSnippet: "Queue local files to be sent with the next remote chat reply.",
+		name: "send_message",
+		label: "Send Message",
+		description: "Send a visible message to the current remote chat. Normal assistant text is not sent remotely.",
+		promptSnippet: "Send a visible message to the current remote chat.",
 		promptGuidelines: [
-			"When a remote chat user asked for a file or generated artifact, use chat_attach with local file paths.",
+			"Use send_message for every ordinary response that remote chat participants should see.",
+			"Normal assistant text is not sent to the remote chat.",
+			"Files can be sent by passing paths under /workspace or /shared in attachments.",
 		],
 		parameters: Type.Object({
-			paths: Type.Array(Type.String({ description: "Local file path to attach" }), { minItems: 1, maxItems: 10 }),
+			text: Type.Optional(Type.String({ description: "Visible message text to send" })),
+			attachments: Type.Optional(
+				Type.Array(Type.String({ description: "Local /workspace or /shared file path to attach" }), {
+					minItems: 1,
+					maxItems: 10,
+				}),
+			),
 		}),
 		renderCall(args, theme) {
-			const files = Array.isArray(args.paths) ? args.paths : [];
-			const preview = files.slice(0, 3).join(", ");
-			const suffix = files.length > 3 ? ` +${files.length - 3} more` : "";
+			const text = typeof args.text === "string" ? args.text.trim() : "";
+			const attachments = Array.isArray(args.attachments) ? args.attachments : [];
+			const preview = text.length > 80 ? `${text.slice(0, 77)}...` : text;
+			const suffix =
+				attachments.length > 0
+					? ` +${attachments.length} attachment${attachments.length === 1 ? "" : "s"}`
+					: "";
 			return new Text(
-				`${theme.fg("toolTitle", theme.bold("chat_attach"))} ${theme.fg("accent", preview || "(none)")}${theme.fg("dim", suffix)}`,
+				`${theme.fg("toolTitle", theme.bold("send_message"))} ${theme.fg(
+					"accent",
+					preview || "(attachment only)",
+				)}${theme.fg("dim", suffix)}`,
 				0,
 				0,
 			);
 		},
 		renderResult(result, _options, theme) {
-			const details = (result.details ?? {}) as { paths?: string[] };
-			const paths = details.paths ?? [];
+			const details = (result.details ?? {}) as { remoteMessageId?: string; attachments?: string[] };
+			const suffix = details.remoteMessageId ? ` ${theme.fg("dim", `(${details.remoteMessageId})`)}` : "";
+			return new Text(`${theme.fg("success", theme.bold("message sent"))}${suffix}`, 0, 0);
+		},
+		async execute(_toolCallId, params, signal) {
+			stopTypingLoop();
+			return withChatInteractionLock(async () => {
+				if (!chatTurnInFlight || !runtime || !liveConnection || !sandbox)
+					throw new Error("send_message can only be used while replying to an active chat turn");
+				if (chatTurnDisposition.type === "skipped")
+					throw new Error("This turn was already skipped; send_message is no longer allowed");
+				signal?.throwIfAborted?.();
+				const text = typeof params.text === "string" ? params.text.trim() : "";
+				const requestedAttachments = Array.isArray(params.attachments) ? params.attachments : [];
+				if (!text && requestedAttachments.length === 0)
+					throw new Error("send_message requires text or at least one attachment");
+				const attachmentPaths: string[] = [];
+				for (const path of requestedAttachments) {
+					signal?.throwIfAborted?.();
+					attachmentPaths.push(await sandbox.stageAttachment(path));
+				}
+				const remoteMessageId = await Promise.race([
+					liveConnection.send(text, attachmentPaths, signal, activeTriggerMessageId),
+					new Promise<string>((_, reject) => setTimeout(() => reject(new Error("send timed out")), 120000)),
+					waitForAbort(signal),
+				]);
+				const outboundRecordId = await runtime.recordActiveJobOutbound(text, remoteMessageId, attachmentPaths);
+				if (chatTurnDisposition.type === "sent") chatTurnDisposition.outboundRecordIds.push(outboundRecordId);
+				else chatTurnDisposition = { type: "sent", outboundRecordIds: [outboundRecordId] };
+				return {
+					content: [{ type: "text", text: "Message sent to the remote chat." }],
+					details: { remoteMessageId, attachments: requestedAttachments, outboundRecordId },
+				};
+			});
+		},
+	});
+
+	pi.registerTool({
+		name: "skip_turn",
+		label: "Skip Turn",
+		description: "Explicitly finish the current remote chat trigger without sending a response.",
+		promptSnippet: "Explicitly ignore the current remote chat trigger.",
+		promptGuidelines: [
+			"Use skip_turn when the trigger does not warrant a visible response.",
+			"Do not use skip_turn after send_message, and do not call other tools after skip_turn.",
+		],
+		parameters: Type.Object({
+			reason: Type.Optional(Type.String({ description: "Optional internal reason for skipping; never sent remotely" })),
+		}),
+		renderCall(args, theme) {
+			const reason = typeof args.reason === "string" ? args.reason.trim() : "";
 			return new Text(
-				`${theme.fg("accent", theme.bold(`queued ${paths.length} attachment${paths.length === 1 ? "" : "s"}`))}${paths.length > 0 ? `\n${paths.join("\n")}` : ""}`,
+				`${theme.fg("toolTitle", theme.bold("skip_turn"))}${reason ? ` ${theme.fg("dim", reason)}` : ""}`,
 				0,
 				0,
 			);
 		},
+		renderResult(_result, _options, theme) {
+			return new Text(theme.fg("muted", "turn skipped"), 0, 0);
+		},
 		async execute(_toolCallId, params, signal) {
-			if (!chatTurnInFlight || !sandbox)
-				throw new Error("chat_attach can only be used while replying to an active chat turn");
-			signal?.throwIfAborted?.();
-			for (const path of params.paths) {
+			stopTypingLoop();
+			return withChatInteractionLock(async () => {
+				if (!chatTurnInFlight || !runtime)
+					throw new Error("skip_turn can only be used while replying to an active chat turn");
+				if (chatTurnDisposition.type === "sent")
+					throw new Error("Cannot skip a turn after send_message has already sent a response");
+				if (chatTurnDisposition.type === "skipped") throw new Error("This turn was already skipped");
 				signal?.throwIfAborted?.();
-				queuedOutboundAttachments.push(await sandbox.stageAttachment(path));
-			}
-			return {
-				content: [{ type: "text", text: `Queued ${params.paths.length} attachment(s).` }],
-				details: { paths: params.paths },
-			};
+				const reason = typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined;
+				chatTurnDisposition = { type: "skipped", reason };
+				return {
+					content: [{ type: "text", text: "Turn skipped. Do not call any more tools for this turn." }],
+					details: { reason },
+				};
+			});
 		},
 	});
 
@@ -1082,15 +1167,15 @@ export default function (pi: ExtensionAPI) {
 		try {
 			chatTurnInFlight = true;
 			activeTriggerMessageId = next.triggerMessageId;
-			queuedOutboundAttachments = [];
+			chatTurnDisposition = { type: "pending" };
 			pendingChatDispatch = true;
 			liveConnection?.setReplyTo(activeTriggerMessageId);
-			startTypingLoop();
 			pi.sendUserMessage(next.prompt);
 			updateStatus(ctx);
 		} catch (error) {
 			pendingChatDispatch = false;
 			chatTurnInFlight = false;
+			chatTurnDisposition = { type: "pending" };
 			stopTypingLoop();
 			const message = error instanceof Error ? error.message : String(error);
 			await runtime.failActiveJob(`dispatch failed: ${message}`);
@@ -1115,6 +1200,7 @@ export default function (pi: ExtensionAPI) {
 		const current = runtime;
 		runtime = undefined;
 		chatTurnInFlight = false;
+		chatTurnDisposition = { type: "pending" };
 		await current.disconnect();
 		if (clearPersistedState) persistChatState(undefined);
 		updateStatus(ctx);
@@ -1122,13 +1208,29 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event) => {
 		if (!chatTurnInFlight) return;
+		if (chatTurnDisposition.type === "skipped") {
+			return {
+				block: true,
+				reason: "This remote chat turn was already skipped. Do not call any more tools.",
+			};
+		}
 		if (
-			["read", "write", "edit", "bash", "chat_attach", "chat_history", "chat_request_secret"].includes(event.toolName)
+			[
+				"read",
+				"write",
+				"edit",
+				"bash",
+				"chat_history",
+				"send_message",
+				"skip_turn",
+				"chat_request_secret",
+			].includes(event.toolName)
 		)
 			return;
 		return {
 			block: true,
-			reason: "pi-chat remote turns only allow read, write, edit, bash, chat_history, and chat_attach",
+			reason:
+				"pi-chat remote turns only allow read, write, edit, bash, chat_history, send_message, skip_turn, and chat_request_secret",
 		};
 	});
 
@@ -1338,7 +1440,8 @@ export default function (pi: ExtensionAPI) {
 			"edit",
 			"bash",
 			"chat_history",
-			"chat_attach",
+			"send_message",
+			"skip_turn",
 			"chat_request_secret",
 			"chat_workers",
 		]);
@@ -1358,6 +1461,35 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async (_event, _ctx) => {});
+
+	pi.on("message_update", async (event) => {
+		if (!chatTurnInFlight) return;
+		const update = (event as unknown as {
+			assistantMessageEvent?: {
+				type?: string;
+				contentIndex?: number;
+				partial?: { content?: Array<{ type?: string; name?: string }> };
+				toolCall?: { name?: string };
+			};
+		}).assistantMessageEvent;
+		if (!update) return;
+		if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
+			const index = update.contentIndex;
+			const block = typeof index === "number" ? update.partial?.content?.[index] : undefined;
+			if (block?.type === "toolCall" && block.name === "send_message") startTypingLoop();
+			return;
+		}
+		if (update.type === "toolcall_end") {
+			if (update.toolCall?.name === "send_message") stopTypingLoop();
+			return;
+		}
+	});
+
+	pi.on("message_end", async (event) => {
+		if (!chatTurnInFlight) return;
+		const message = event.message as unknown as { role?: string };
+		if (message.role === "assistant") stopTypingLoop();
+	});
 
 	pi.on("context", async (event) => {
 		return {
@@ -1399,10 +1531,39 @@ export default function (pi: ExtensionAPI) {
 			updateStatus(ctx);
 			return;
 		}
+		stopTypingLoop();
 		const summary = extractAssistantSummary(event.messages as unknown[]);
-		if (summary.stopReason === "aborted") {
-			stopTypingLoop();
+		const disposition = chatTurnDisposition;
+
+		if (disposition.type !== "pending") {
 			chatTurnInFlight = false;
+			chatTurnDisposition = { type: "pending" };
+			if (disposition.type === "sent") {
+				await runtime.completeActiveJob({ disposition: "sent", outboundRecordIds: disposition.outboundRecordIds });
+			} else {
+				await runtime.completeActiveJob({ disposition: "skipped", skipReason: disposition.reason });
+			}
+			if (summary.stopReason === "error" || summary.stopReason === "length") {
+				const errorMessage = summary.errorMessage || `agent ${summary.stopReason} after completing remote turn`;
+				ctx.ui.notify(errorMessage, "warning");
+			}
+			if (summary.stopReason === "aborted") {
+				const action = pendingControlAction;
+				pendingControlAction = undefined;
+				if (action) {
+					await action();
+					updateStatus(ctx);
+					return;
+				}
+			}
+			updateStatus(ctx);
+			await tryDispatch(ctx);
+			return;
+		}
+
+		if (summary.stopReason === "aborted") {
+			chatTurnInFlight = false;
+			chatTurnDisposition = { type: "pending" };
 			await runtime.failActiveJob("aborted");
 			const action = pendingControlAction;
 			pendingControlAction = undefined;
@@ -1416,8 +1577,8 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		if (summary.stopReason === "error" || summary.stopReason === "length") {
-			stopTypingLoop();
 			chatTurnInFlight = false;
+			chatTurnDisposition = { type: "pending" };
 			const errorMessage = summary.errorMessage || `agent ${summary.stopReason}`;
 			await runtime.failActiveJob(errorMessage);
 			if (liveConnection) {
@@ -1432,36 +1593,13 @@ export default function (pi: ExtensionAPI) {
 			await tryDispatch(ctx);
 			return;
 		}
-		stopTypingLoop();
-		let remoteMessageId: string | undefined;
-		const attachmentPaths = [...queuedOutboundAttachments];
-		queuedOutboundAttachments = [];
-		const finalText = summary.text || (attachmentPaths.length > 0 ? "Attached requested file(s)." : "");
-		if (liveConnection && finalText) {
-			try {
-				remoteMessageId = await Promise.race([
-					liveConnection.send(finalText, attachmentPaths, ctx.signal, activeTriggerMessageId),
-					new Promise<string>((_, reject) => setTimeout(() => reject(new Error("send timed out")), 120000)),
-					waitForAbort(ctx.signal),
-				]);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				chatTurnInFlight = false;
-				if (error instanceof Error && error.name === "AbortError") {
-					await runtime.failActiveJob("aborted");
-					updateStatus(ctx);
-					await tryDispatch(ctx);
-					return;
-				}
-				await runtime.failActiveJob(`send failed: ${message}`);
-				updateStatus(ctx, message);
-				await tryDispatch(ctx);
-				return;
-			}
-		}
+
 		chatTurnInFlight = false;
-		await runtime.completeActiveJob(finalText, remoteMessageId, attachmentPaths);
-		updateStatus(ctx);
+		chatTurnDisposition = { type: "pending" };
+		const errorMessage = "Agent ended remote chat turn without calling send_message or skip_turn";
+		await runtime.failActiveJob(errorMessage);
+		ctx.ui.notify(errorMessage, "warning");
+		updateStatus(ctx, errorMessage);
 		await tryDispatch(ctx);
 	});
 }

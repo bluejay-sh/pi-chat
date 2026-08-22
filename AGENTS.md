@@ -14,7 +14,7 @@ Discord/Telegram ←→ Live Adapter ←→ Runtime (log, jobs, slices) ←→ p
 - **One VM per connection.** Started on `/chat-connect`, closed on `/chat-disconnect`. `/chat-spawn-all` launches one detached tmux/pi worker per configured channel using the `--chat-conversation <account/channel>` extension flag. `/chat-workers`, `/chat-open-all`, and `/chat-kill-all` manage those workers through tmux. Workers write status JSON to `~/.pi/agent/chat/worker-status/`; the `chat_workers` tool reads it.
 - **One JSONL log per channel.** Append-only event stream: inbound, outbound, job lifecycle.
 - **Trigger-based dispatch.** Mentions in channels, every message in DMs. Triggers queue jobs; jobs produce slices of inbound records for the agent.
-- **Tools run inside the VM.** `read`, `write`, `edit`, `bash` are routed through Gondolin. `chat_history` and `chat_attach` run on the host.
+- **Tools run inside the VM.** `read`, `write`, `edit`, `bash` are routed through Gondolin. `chat_history`, `send_message`, and `skip_turn` run on the host.
 
 ## Entry point
 
@@ -99,6 +99,8 @@ Discord/Telegram ←→ Live Adapter ←→ Runtime (log, jobs, slices) ←→ p
 - `job_queued` records a trigger. `sliceStartRecordId` is derived at dispatch time from the last `job_completed.triggerRecordId`.
 - Failed jobs do not advance the consumption boundary.
 - The prompt slice includes all inbound records between the last completed boundary and the trigger.
+- Remote participation is explicit: normal assistant text is session-only. A turn completes by calling `send_message` one or more times or `skip_turn` once.
+- `send_message` appends outbound records as messages are actually sent; `job_completed` records whether the turn was sent or skipped.
 - On reconnect, catch-up messages are logged but do not trigger until a new trigger arrives after arming.
 
 ## Remote control commands
