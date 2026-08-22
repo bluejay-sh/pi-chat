@@ -83,7 +83,11 @@ To send a visible response, use send_message.
 If the trigger does not warrant a response, you may opt instead to use skip_turn.
 Do not end a remote chat turn without calling send_message or skip_turn.
 You may call send_message more than once when multiple visible messages are genuinely useful.
-After calling skip_turn, do not call any other tools for that turn.`;
+After calling skip_turn, do not call any other tools for that turn.
+
+Not every message deserves a response, and responding too eagerly or without solid intent behind it can overwhelm the chat.
+
+If messages are coming frequently, it may be beneficial to skip them if you don't know immediately what you want to say, because thinking deeply can cause you to fall behind the chat, and compromise your timing.`;
 }
 
 type AssistantSummary = {
@@ -1169,7 +1173,7 @@ export default function (pi: ExtensionAPI) {
 			activeTriggerMessageId = next.triggerMessageId;
 			chatTurnDisposition = { type: "pending" };
 			pendingChatDispatch = true;
-			liveConnection?.setReplyTo(activeTriggerMessageId);
+			//liveConnection?.setReplyTo(activeTriggerMessageId);
 			pi.sendUserMessage(next.prompt);
 			updateStatus(ctx);
 		} catch (error) {
