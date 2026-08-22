@@ -79,8 +79,8 @@ To send files back, write them under /workspace or /shared and pass those paths 
 Use chat_history to look up older messages when needed.
 
 Normal assistant text is private session output and is NOT sent to the remote chat.
-To send a visible response, you MUST use send_message.
-If the trigger does not warrant a response, you MUST use skip_turn.
+To send a visible response, use send_message.
+If the trigger does not warrant a response, you may opt instead to use skip_turn.
 Do not end a remote chat turn without calling send_message or skip_turn.
 You may call send_message more than once when multiple visible messages are genuinely useful.
 After calling skip_turn, do not call any other tools for that turn.`;
@@ -901,7 +901,7 @@ export default function (pi: ExtensionAPI) {
 		void liveConnection.startTyping();
 		typingInterval = setInterval(() => {
 			void liveConnection?.startTyping();
-		}, 4000);
+		}, 9000);
 	}
 
 	function stopTypingLoop(): void {
