@@ -1030,9 +1030,7 @@ export default function (pi: ExtensionAPI) {
 			const attachments = Array.isArray(args.attachments) ? args.attachments : [];
 			const preview = text.length > 80 ? `${text.slice(0, 77)}...` : text;
 			const suffix =
-				attachments.length > 0
-					? ` +${attachments.length} attachment${attachments.length === 1 ? "" : "s"}`
-					: "";
+				attachments.length > 0 ? ` +${attachments.length} attachment${attachments.length === 1 ? "" : "s"}` : "";
 			return new Text(
 				`${theme.fg("toolTitle", theme.bold("send_message"))} ${theme.fg(
 					"accent",
@@ -1219,16 +1217,9 @@ export default function (pi: ExtensionAPI) {
 			};
 		}
 		if (
-			[
-				"read",
-				"write",
-				"edit",
-				"bash",
-				"chat_history",
-				"send_message",
-				"skip_turn",
-				"chat_request_secret",
-			].includes(event.toolName)
+			["read", "write", "edit", "bash", "chat_history", "send_message", "skip_turn", "chat_request_secret"].includes(
+				event.toolName,
+			)
 		)
 			return;
 		return {
@@ -1468,14 +1459,16 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("message_update", async (event) => {
 		if (!chatTurnInFlight) return;
-		const update = (event as unknown as {
-			assistantMessageEvent?: {
-				type?: string;
-				contentIndex?: number;
-				partial?: { content?: Array<{ type?: string; name?: string }> };
-				toolCall?: { name?: string };
-			};
-		}).assistantMessageEvent;
+		const update = (
+			event as unknown as {
+				assistantMessageEvent?: {
+					type?: string;
+					contentIndex?: number;
+					partial?: { content?: Array<{ type?: string; name?: string }> };
+					toolCall?: { name?: string };
+				};
+			}
+		).assistantMessageEvent;
 		if (!update) return;
 		if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
 			const index = update.contentIndex;
